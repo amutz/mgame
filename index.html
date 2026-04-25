@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
   <title>Matthewverse</title>
   <style>
     html, body {
@@ -57,6 +57,62 @@
       height: auto;
     }
     #controls { margin-top: 10px; font-size: 11px; color: #888; }
+
+    body {
+      touch-action: manipulation;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+      overscroll-behavior: none;
+    }
+    canvas#game { max-width: 100%; height: auto; touch-action: none; }
+
+    #touch-controls { display: none; position: fixed; inset: 0; pointer-events: none; z-index: 10; }
+    body.touch #touch-controls { display: block; }
+    body.touch #controls { display: none; }
+
+    #stick-zone {
+      position: absolute; left: 0; top: 0; width: 50vw; height: 100vh;
+      pointer-events: auto; touch-action: none;
+    }
+    #stick-base, #stick-knob {
+      position: absolute; border-radius: 50%; pointer-events: none;
+      display: none;
+    }
+    #stick-base {
+      width: 160px; height: 160px;
+      background: rgba(255,255,255,0.06);
+      border: 2px solid rgba(255,255,255,0.25);
+    }
+    #stick-knob {
+      width: 70px; height: 70px;
+      background: rgba(255,255,255,0.30);
+      border: 2px solid rgba(255,255,255,0.65);
+    }
+
+    #action-zone {
+      position: absolute; right: 18px; bottom: 18px;
+      display: grid;
+      grid-template-columns: repeat(2, 96px);
+      grid-template-rows: repeat(2, 96px);
+      gap: 14px;
+      pointer-events: none;
+    }
+    #action-zone button {
+      pointer-events: auto;
+      width: 96px; height: 96px; border-radius: 50%;
+      border: 2px solid rgba(255,255,255,0.55);
+      background: rgba(0,0,0,0.35);
+      color: #fff;
+      font-family: inherit; font-size: 13px; letter-spacing: 1px;
+      touch-action: none;
+      -webkit-tap-highlight-color: transparent;
+      cursor: pointer;
+    }
+    #btn-jump { grid-column: 2; grid-row: 1; background: rgba(80,160,80,0.35); }
+    #btn-punch { grid-column: 1; grid-row: 2; background: rgba(200,80,80,0.35); }
+    #btn-kick { grid-column: 2; grid-row: 2; background: rgba(80,120,200,0.35); }
+    #action-zone button.held { background: rgba(255,255,255,0.45); }
   </style>
 </head>
 <body>
@@ -71,6 +127,17 @@
   <canvas id="game" width="960" height="540"></canvas>
   <div id="controls">
     Move: WASD / Arrow keys &nbsp;·&nbsp; Punch: J &nbsp;·&nbsp; Kick: K &nbsp;·&nbsp; Jump: Space
+  </div>
+  <div id="touch-controls" aria-hidden="true">
+    <div id="stick-zone">
+      <div id="stick-base"></div>
+      <div id="stick-knob"></div>
+    </div>
+    <div id="action-zone">
+      <button id="btn-jump" type="button">JUMP</button>
+      <button id="btn-punch" type="button">PUNCH</button>
+      <button id="btn-kick" type="button">KICK</button>
+    </div>
   </div>
   <script>
 (() => {
@@ -105,6 +172,100 @@
   function consumePress(code) {
     if (pressed.has(code)) { pressed.delete(code); return true; }
     return false;
+  }
+
+  // Touch controls (iPad / phones)
+  const isTouch = ("ontouchstart" in window) || navigator.maxTouchPoints > 0;
+  if (isTouch) {
+    document.body.classList.add("touch");
+
+    const dirCode = { up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight" };
+    const heldDirs = new Set();
+    function setDirs(nextArr) {
+      const next = new Set(nextArr);
+      for (const d of heldDirs) if (!next.has(d)) keys.delete(dirCode[d]);
+      for (const d of next) {
+        if (!heldDirs.has(d) && !keys.has(dirCode[d])) pressed.add(dirCode[d]);
+        keys.add(dirCode[d]);
+      }
+      heldDirs.clear();
+      next.forEach(d => heldDirs.add(d));
+    }
+
+    const stickZone = document.getElementById("stick-zone");
+    const stickBase = document.getElementById("stick-base");
+    const stickKnob = document.getElementById("stick-knob");
+    const STICK_R = 70;
+    const DEAD = 14;
+    let stickPid = null, sx0 = 0, sy0 = 0;
+
+    function placeStick(cx, cy, kx, ky) {
+      stickBase.style.left = (cx - 80) + "px";
+      stickBase.style.top  = (cy - 80) + "px";
+      stickKnob.style.left = (kx - 35) + "px";
+      stickKnob.style.top  = (ky - 35) + "px";
+    }
+
+    stickZone.addEventListener("pointerdown", (e) => {
+      if (stickPid !== null) return;
+      stickPid = e.pointerId;
+      stickZone.setPointerCapture(stickPid);
+      const r = stickZone.getBoundingClientRect();
+      sx0 = e.clientX - r.left;
+      sy0 = e.clientY - r.top;
+      stickBase.style.display = "block";
+      stickKnob.style.display = "block";
+      placeStick(sx0, sy0, sx0, sy0);
+      e.preventDefault();
+    });
+    stickZone.addEventListener("pointermove", (e) => {
+      if (e.pointerId !== stickPid) return;
+      const r = stickZone.getBoundingClientRect();
+      let dx = (e.clientX - r.left) - sx0;
+      let dy = (e.clientY - r.top) - sy0;
+      const mag = Math.hypot(dx, dy);
+      let kx = sx0 + dx, ky = sy0 + dy;
+      if (mag > STICK_R) {
+        kx = sx0 + dx / mag * STICK_R;
+        ky = sy0 + dy / mag * STICK_R;
+      }
+      placeStick(sx0, sy0, kx, ky);
+      if (mag < DEAD) { setDirs([]); return; }
+      const ax = Math.abs(dx), ay = Math.abs(dy);
+      const dirs = [];
+      if (ax > ay * 0.414) dirs.push(dx > 0 ? "right" : "left");
+      if (ay > ax * 0.414) dirs.push(dy > 0 ? "down" : "up");
+      setDirs(dirs);
+    });
+    function endStick(e) {
+      if (e.pointerId !== stickPid) return;
+      stickPid = null;
+      stickBase.style.display = "none";
+      stickKnob.style.display = "none";
+      setDirs([]);
+    }
+    stickZone.addEventListener("pointerup", endStick);
+    stickZone.addEventListener("pointercancel", endStick);
+
+    function bindButton(id, code) {
+      const btn = document.getElementById(id);
+      btn.addEventListener("pointerdown", (e) => {
+        btn.setPointerCapture(e.pointerId);
+        btn.classList.add("held");
+        if (!keys.has(code)) pressed.add(code);
+        keys.add(code);
+        e.preventDefault();
+      });
+      function release() {
+        btn.classList.remove("held");
+        keys.delete(code);
+      }
+      btn.addEventListener("pointerup", release);
+      btn.addEventListener("pointercancel", release);
+    }
+    bindButton("btn-punch", "KeyJ");
+    bindButton("btn-kick", "KeyK");
+    bindButton("btn-jump", "Space");
   }
 
   class Fighter {
