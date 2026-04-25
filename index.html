@@ -1,0 +1,2182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Matthewverse</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #111;
+      color: #f4f4f4;
+      font-family: "Press Start 2P", "Courier New", monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+    }
+    #hud {
+      width: 960px;
+      max-width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 8px 6px;
+      box-sizing: border-box;
+      letter-spacing: 1px;
+    }
+    #title {
+      font-weight: bold;
+      font-size: 18px;
+      color: #ffd34d;
+      text-shadow: 2px 2px 0 #6b3a00;
+    }
+    #health-wrap { display: flex; align-items: center; gap: 8px; }
+    #health-wrap .label { font-size: 12px; color: #ccc; }
+    #health-bar {
+      width: 220px;
+      height: 14px;
+      background: #2a2a2a;
+      border: 2px solid #555;
+      position: relative;
+    }
+    #health-fill {
+      height: 100%;
+      width: 100%;
+      background: linear-gradient(90deg, #ff3838 0%, #ff7a00 60%, #ffd34d 100%);
+      transition: width 120ms linear;
+    }
+    #score { font-size: 14px; color: #aef; }
+    canvas#game {
+      background: #000;
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+      border: 2px solid #333;
+      max-width: 100%;
+      height: auto;
+    }
+    #controls { margin-top: 10px; font-size: 11px; color: #888; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div id="title">MATTHEWVERSE</div>
+    <div id="health-wrap">
+      <span class="label">HP</span>
+      <div id="health-bar"><div id="health-fill"></div></div>
+    </div>
+    <div id="score">SCORE 0</div>
+  </div>
+  <canvas id="game" width="960" height="540"></canvas>
+  <div id="controls">
+    Move: WASD / Arrow keys &nbsp;·&nbsp; Punch: J &nbsp;·&nbsp; Kick: K &nbsp;·&nbsp; Jump: Space
+  </div>
+  <script>
+(() => {
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width;
+  const H = canvas.height;
+
+  const FLOOR_Z_FAR = 0;
+  const FLOOR_Z_NEAR = 120;
+  const FLOOR_SCREEN_TOP = 300;
+  const FLOOR_SCREEN_BOTTOM = 500;
+  let worldWidth = 3000;
+  const GRAVITY = 0.55;
+  const JUMP_VELOCITY = 8.5;
+
+  function zToScreenY(z) {
+    const t = (z - FLOOR_Z_FAR) / (FLOOR_Z_NEAR - FLOOR_Z_FAR);
+    return FLOOR_SCREEN_TOP + t * (FLOOR_SCREEN_BOTTOM - FLOOR_SCREEN_TOP);
+  }
+
+  const keys = new Set();
+  const pressed = new Set();
+  window.addEventListener("keydown", (e) => {
+    if (!keys.has(e.code)) pressed.add(e.code);
+    keys.add(e.code);
+    if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Space"].includes(e.code)) {
+      e.preventDefault();
+    }
+  });
+  window.addEventListener("keyup", (e) => keys.delete(e.code));
+  function consumePress(code) {
+    if (pressed.has(code)) { pressed.delete(code); return true; }
+    return false;
+  }
+
+  class Fighter {
+    constructor(opts) {
+      this.x = opts.x ?? 0;
+      this.z = opts.z ?? 60;
+      this.facing = opts.facing ?? 1;
+      this.speed = opts.speed ?? 2.4;
+      this.hp = opts.hp ?? 100;
+      this.maxHp = this.hp;
+      this.width = opts.width ?? 28;
+      this.depth = opts.depth ?? 14;
+      this.height = opts.height ?? 70;
+      this.color = opts.color ?? "#4ad";
+      this.trim = opts.trim ?? "#fff";
+      this.style = opts.style ?? "player";
+      this.attackTimer = 0;
+      this.attackKind = null;
+      this.attackHit = false;
+      this.hitFlash = 0;
+      this.knockbackVx = 0;
+      this.knockbackVz = 0;
+      this.jumpY = 0;
+      this.vy = 0;
+      this.alive = true;
+      this.kind = opts.kind ?? "fighter";
+    }
+    get screenY() { return zToScreenY(this.z); }
+    get effSy() { return this.screenY - this.jumpY; }
+    get grounded() { return this.jumpY === 0 && this.vy === 0; }
+    jump() {
+      if (this.grounded) this.vy = JUMP_VELOCITY;
+    }
+    rect() {
+      const sy = this.effSy;
+      return {
+        left: this.x - this.width / 2,
+        right: this.x + this.width / 2,
+        top: sy - this.height,
+        bottom: sy,
+      };
+    }
+    attackBox() {
+      if (!this.attackTimer) return null;
+      const sizeMul = this.width / 28;
+      const reach = (this.attackKind === "kick" ? 38 : 28) * sizeMul;
+      const heightFrac = this.attackKind === "kick" ? 0.45 : 0.7;
+      const yTop = this.effSy - this.height * heightFrac;
+      const yBot = yTop + 24 * sizeMul;
+      const x0 = this.facing > 0 ? this.x + this.width / 2 : this.x - this.width / 2 - reach;
+      return {
+        left: x0, right: x0 + reach, top: yTop, bottom: yBot,
+        zMin: this.z - 10 * sizeMul, zMax: this.z + 10 * sizeMul,
+      };
+    }
+    startAttack(kind) {
+      if (this.attackTimer > 0) return;
+      this.attackKind = kind;
+      this.attackTimer = kind === "kick" ? 22 : 16;
+      this.attackHit = false;
+    }
+    takeHit(from, dmg) {
+      this.hp -= dmg;
+      this.hitFlash = 8;
+      this.knockbackVx = (from.facing || 1) * 4;
+      this.knockbackVz = 0;
+      if (this.hp <= 0) this.alive = false;
+    }
+    update() {
+      if (this.attackTimer > 0) this.attackTimer--;
+      if (this.hitFlash > 0) this.hitFlash--;
+      if (this.knockbackVx !== 0 || this.knockbackVz !== 0) {
+        moveWithCollision(this, this.knockbackVx, this.knockbackVz);
+      }
+      this.knockbackVx *= 0.78;
+      this.knockbackVz *= 0.78;
+      if (Math.abs(this.knockbackVx) < 0.1) this.knockbackVx = 0;
+      this.z = Math.max(FLOOR_Z_FAR + 4, Math.min(FLOOR_Z_NEAR - 4, this.z));
+      this.x = Math.max(20, Math.min(worldWidth - 20, this.x));
+      if (this.jumpY > 0 || this.vy !== 0) {
+        this.jumpY += this.vy;
+        this.vy -= GRAVITY;
+        if (this.jumpY <= 0) {
+          this.jumpY = 0;
+          this.vy = 0;
+        }
+      }
+    }
+    draw(camX) {
+      const sx = this.x - camX;
+      const groundY = this.screenY;
+      const sy = groundY - this.jumpY;
+      const airT = Math.min(1, this.jumpY / 60);
+      ctx.fillStyle = `rgba(0,0,0,${0.45 - airT * 0.25})`;
+      ctx.beginPath();
+      ctx.ellipse(sx, groundY + 2, this.width * 0.55 * (1 - airT * 0.4), 5 * (1 - airT * 0.4), 0, 0, Math.PI * 2);
+      ctx.fill();
+      switch (this.style) {
+        case "satyr": drawSatyrBody(this, sx, sy); break;
+        case "skeleton": drawSkeletonBody(this, sx, sy); break;
+        case "harpy": drawHarpyBody(this, sx, sy); break;
+        case "merrow": drawMerrowBody(this, sx, sy); break;
+        case "dionysus": drawDionysusBody(this, sx, sy); break;
+        case "minotaur": drawMinotaurBody(this, sx, sy); break;
+        case "poseidon": drawPoseidonBody(this, sx, sy); break;
+        default: drawPlayerBody(this, sx, sy); break;
+      }
+    }
+  }
+
+  // ---------- Per-style body drawing ----------
+
+  function drawPlayerBody(f, sx, sy) {
+    const flashing = f.hitFlash > 0 && f.hitFlash % 2 === 0;
+    const w = f.width, h = f.height, halfW = w / 2;
+    ctx.fillStyle = flashing ? "#fff" : f.color;
+    ctx.fillRect(sx - halfW, sy - h, w, h - 24);
+    const isKicking = f.attackTimer > 0 && f.attackKind === "kick";
+    const halfLegW = halfW - 1;
+    ctx.fillStyle = "#222";
+    if (isKicking) {
+      const backLegX = f.facing > 0 ? sx - halfW : sx + 1;
+      ctx.fillRect(backLegX, sy - 24, halfLegW, 24);
+    } else {
+      ctx.fillRect(sx - halfW, sy - 24, halfLegW, 24);
+      ctx.fillRect(sx + 1, sy - 24, halfLegW, 24);
+    }
+    ctx.fillStyle = "#f1c27d";
+    ctx.fillRect(sx - 10, sy - h - 16, 20, 16);
+    ctx.fillStyle = f.trim;
+    ctx.fillRect(sx - 10, sy - h - 8, 20, 4);
+    const tailX = f.facing > 0 ? sx - 14 : sx + 10;
+    ctx.fillRect(tailX, sy - h - 8, 4, 10);
+    ctx.fillStyle = "#000";
+    const eo = f.facing > 0 ? 2 : -2;
+    ctx.fillRect(sx - 4 + eo, sy - h - 4, 3, 3);
+    ctx.fillRect(sx + 1 + eo, sy - h - 4, 3, 3);
+    if (f.attackTimer > 0) {
+      const phase = f.attackKind === "kick" ? 22 : 16;
+      const t = 1 - f.attackTimer / phase;
+      const ext = Math.sin(t * Math.PI) * (f.attackKind === "kick" ? 28 : 22);
+      const armY = f.attackKind === "kick" ? sy - 30 : sy - 50;
+      const armH = f.attackKind === "kick" ? 10 : 8;
+      ctx.fillStyle = f.attackKind === "kick" ? "#222" : "#f1c27d";
+      const ax = f.facing > 0 ? sx + halfW : sx - halfW - ext;
+      ctx.fillRect(ax, armY, ext, armH);
+    }
+  }
+
+  function drawSatyrBody(f, sx, sy) {
+    const flashing = f.hitFlash > 0 && f.hitFlash % 2 === 0;
+    const w = f.width, h = f.height, halfW = w / 2, halfLegW = halfW - 1;
+    const skin = "#c8956a";
+    const fur = flashing ? "#fff" : f.color;
+    const isKicking = f.attackTimer > 0 && f.attackKind === "kick";
+    // furred legs
+    ctx.fillStyle = fur;
+    if (isKicking) {
+      const backLegX = f.facing > 0 ? sx - halfW : sx + 1;
+      ctx.fillRect(backLegX, sy - 28, halfLegW, 24);
+    } else {
+      ctx.fillRect(sx - halfW, sy - 28, halfLegW, 24);
+      ctx.fillRect(sx + 1, sy - 28, halfLegW, 24);
+    }
+    // fur tufts (lighter speckles)
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+    if (!isKicking) {
+      ctx.fillRect(sx - halfW + 2, sy - 18, 2, 2);
+      ctx.fillRect(sx + halfW - 4, sy - 14, 2, 2);
+      ctx.fillRect(sx - 2, sy - 22, 2, 2);
+    }
+    // black hooves
+    ctx.fillStyle = "#0e0608";
+    if (isKicking) {
+      const backLegX = f.facing > 0 ? sx - halfW : sx + 1;
+      ctx.fillRect(backLegX, sy - 4, halfLegW, 4);
+    } else {
+      ctx.fillRect(sx - halfW, sy - 4, halfLegW, 4);
+      ctx.fillRect(sx + 1, sy - 4, halfLegW, 4);
+    }
+    // bare skin torso
+    ctx.fillStyle = flashing ? "#fff" : skin;
+    ctx.fillRect(sx - halfW + 2, sy - h, w - 4, h - 28);
+    // sash diagonal across chest
+    ctx.fillStyle = f.trim;
+    ctx.fillRect(sx - halfW + 2, sy - h + 22, w - 4, 4);
+    // head (skin)
+    ctx.fillStyle = flashing ? "#fff" : skin;
+    ctx.fillRect(sx - 10, sy - h - 16, 20, 16);
+    // beard
+    ctx.fillStyle = "#3a2410";
+    ctx.fillRect(sx - 4, sy - h, 8, 6);
+    // pointed ears
+    ctx.fillStyle = skin;
+    ctx.fillRect(sx - 13, sy - h - 10, 3, 4);
+    ctx.fillRect(sx + 10, sy - h - 10, 3, 4);
+    // horns curving back
+    ctx.fillStyle = "#2a1c08";
+    ctx.fillRect(sx - 9, sy - h - 22, 3, 8);
+    ctx.fillRect(sx + 6, sy - h - 22, 3, 8);
+    ctx.fillRect(sx - 12, sy - h - 22, 3, 3);
+    ctx.fillRect(sx + 9, sy - h - 22, 3, 3);
+    // yellow eyes with black pupil
+    ctx.fillStyle = "#ffd54a";
+    const eo = f.facing > 0 ? 2 : -2;
+    ctx.fillRect(sx - 4 + eo, sy - h - 4, 3, 3);
+    ctx.fillRect(sx + 1 + eo, sy - h - 4, 3, 3);
+    ctx.fillStyle = "#000";
+    ctx.fillRect(sx - 3 + eo, sy - h - 3, 1, 1);
+    ctx.fillRect(sx + 2 + eo, sy - h - 3, 1, 1);
+    // attack
+    if (f.attackTimer > 0) {
+      const phase = f.attackKind === "kick" ? 22 : 16;
+      const t = 1 - f.attackTimer / phase;
+      const ext = Math.sin(t * Math.PI) * (f.attackKind === "kick" ? 28 : 22);
+      if (f.attackKind === "punch") {
+        const armY = sy - 50;
+        ctx.fillStyle = skin;
+        const ax = f.facing > 0 ? sx + halfW : sx - halfW - ext;
+        ctx.fillRect(ax, armY, ext, 8);
+        if (ext > 8) {
+          ctx.fillStyle = "#4a2f15";
+          const tipX = f.facing > 0 ? ax + ext - 6 : ax - 4;
+          ctx.fillRect(tipX, armY - 5, 10, 18);
+        }
+      } else {
+        const armY = sy - 30;
+        ctx.fillStyle = fur;
+        const ax = f.facing > 0 ? sx + halfW : sx - halfW - ext;
+        ctx.fillRect(ax, armY, ext, 10);
+        if (ext > 8) {
+          ctx.fillStyle = "#0e0608";
+          const tipX = f.facing > 0 ? ax + ext - 4 : ax;
+          ctx.fillRect(tipX, armY + 2, 4, 8);
+        }
+      }
+    }
+  }
+
+  function drawSkeletonBody(f, sx, sy) {
+    const flashing = f.hitFlash > 0 && f.hitFlash % 2 === 0;
+    const w = f.width, h = f.height, halfW = w / 2;
+    const bone = flashing ? "#fff" : f.color;
+    const isKicking = f.attackTimer > 0 && f.attackKind === "kick";
+    // thin bony legs
+    ctx.fillStyle = bone;
+    if (isKicking) {
+      const backLegX = f.facing > 0 ? sx - 6 : sx + 2;
+      ctx.fillRect(backLegX, sy - 28, 4, 28);
+    } else {
+      ctx.fillRect(sx - 6, sy - 28, 4, 28);
+      ctx.fillRect(sx + 2, sy - 28, 4, 28);
+    }
+    // pelvis
+    ctx.fillRect(sx - halfW + 2, sy - 32, w - 4, 6);
+    // torso (ribcage)
+    ctx.fillRect(sx - halfW + 2, sy - h + 2, w - 4, h - 36);
+    // rib lines
+    ctx.fillStyle = "#000";
+    for (let r = 0; r < 4; r++) {
+      ctx.fillRect(sx - halfW + 4, sy - h + 8 + r * 6, w - 8, 1);
+    }
+    // sternum
+    ctx.fillRect(sx - 1, sy - h + 6, 2, h - 42);
+    // skull
+    ctx.fillStyle = bone;
+    ctx.fillRect(sx - 10, sy - h - 18, 20, 18);
+    // jaw protrusion
+    ctx.fillRect(sx - 8, sy - h - 2, 16, 4);
+    // eye sockets
+    ctx.fillStyle = "#000";
+    const eo = f.facing > 0 ? 2 : -2;
+    ctx.fillRect(sx - 7 + eo, sy - h - 13, 5, 5);
+    ctx.fillRect(sx + 2 + eo, sy - h - 13, 5, 5);
+    // nose triangle
+    ctx.fillRect(sx - 1, sy - h - 7, 2, 3);
+    // teeth
+    for (let t = 0; t < 5; t++) {
+      ctx.fillRect(sx - 7 + t * 3, sy - h - 1, 1, 3);
+    }
+    // attack
+    if (f.attackTimer > 0) {
+      const phase = f.attackKind === "kick" ? 22 : 16;
+      const t = 1 - f.attackTimer / phase;
+      const ext = Math.sin(t * Math.PI) * (f.attackKind === "kick" ? 28 : 22);
+      if (f.attackKind === "punch") {
+        const armY = sy - 50;
+        ctx.fillStyle = bone;
+        const ax = f.facing > 0 ? sx + halfW : sx - halfW - ext;
+        ctx.fillRect(ax, armY, ext, 4);
+        // rusty blade at tip
+        if (ext > 8) {
+          ctx.fillStyle = "#a5a09a";
+          const bladeX = f.facing > 0 ? ax + ext : ax - 14;
+          ctx.fillRect(bladeX, armY - 4, 14, 4);
+          ctx.fillStyle = f.trim;
+          ctx.fillRect(f.facing > 0 ? bladeX - 2 : bladeX + 14, armY - 5, 2, 6);
+        }
+      } else {
+        const armY = sy - 30;
+        ctx.fillStyle = bone;
+        const ax = f.facing > 0 ? sx + halfW : sx - halfW - ext;
+        ctx.fillRect(ax, armY, ext, 6);
+      }
+    }
+  }
+
+  function drawDionysusBody(f, sx, sy) {
+    const flashing = f.hitFlash > 0 && f.hitFlash % 2 === 0;
+    const w = f.width, h = f.height, halfW = w / 2;
+    const sizeMul = w / 28;
+    const skin = "#e6b88a";
+    const robe = flashing ? "#fff" : f.color;
+    const robeShadow = "#3a1248";
+    // flowing robe — flares wider at the bottom
+    ctx.fillStyle = robeShadow;
+    ctx.beginPath();
+    ctx.moveTo(sx - halfW * 0.85, sy - h * 0.7);
+    ctx.lineTo(sx + halfW * 0.85, sy - h * 0.7);
+    ctx.lineTo(sx + halfW * 1.15, sy);
+    ctx.lineTo(sx - halfW * 1.15, sy);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = robe;
+    ctx.beginPath();
+    ctx.moveTo(sx - halfW * 0.78, sy - h * 0.7);
+    ctx.lineTo(sx + halfW * 0.78, sy - h * 0.7);
+    ctx.lineTo(sx + halfW * 1.05, sy - 3);
+    ctx.lineTo(sx - halfW * 1.05, sy - 3);
+    ctx.closePath();
+    ctx.fill();
+    // robe folds
+    ctx.fillStyle = robeShadow;
+    for (let k = -2; k <= 2; k++) {
+      const fx = sx + k * halfW * 0.32;
+      ctx.fillRect(fx - 1, sy - h * 0.6, 2, h * 0.6 - 4);
+    }
+    // golden trim
+    ctx.fillStyle = f.trim;
+    ctx.fillRect(sx - halfW * 0.85, sy - h * 0.7, halfW * 1.7, 3);
+    ctx.fillRect(sx - halfW * 1.15, sy - 3, halfW * 2.3, 3);
+    // bare chest above robe
+    ctx.fillStyle = flashing ? "#fff" : skin;
+    ctx.fillRect(sx - halfW * 0.7, sy - h, halfW * 1.4, h * 0.32);
+    // golden chest bar
+    ctx.fillStyle = f.trim;
+    ctx.fillRect(sx - halfW * 0.7, sy - h * 0.78, halfW * 1.4, 3);
+    // head
+    const headW = 28 * sizeMul;
+    const headH = 22 * sizeMul;
+    ctx.fillStyle = flashing ? "#fff" : skin;
+    ctx.fillRect(sx - headW / 2, sy - h - headH, headW, headH);
+    // thick beard
+    ctx.fillStyle = "#3a2010";
+    ctx.fillRect(sx - headW / 2 + 2, sy - h - 6, headW - 4, 12);
+    ctx.fillRect(sx - headW / 2 + 4, sy - h, headW - 8, 6);
+    // grape leaf crown
+    ctx.fillStyle = "#2c8030";
+    ctx.fillRect(sx - headW / 2 - 2, sy - h - headH - 4, headW + 4, 6);
+    for (let k = -2; k <= 2; k++) {
+      ctx.beginPath();
+      ctx.arc(sx + k * 7, sy - h - headH - 4, 4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // grapes
+    ctx.fillStyle = "#5e1f74";
+    for (const [bx, by] of [[-12, 0], [10, -1]]) {
+      ctx.beginPath();
+      ctx.arc(sx + bx, sy - h - headH + by, 2.2, 0, Math.PI * 2);
+      ctx.arc(sx + bx + 3, sy - h - headH + by + 2, 2.2, 0, Math.PI * 2);
+      ctx.arc(sx + bx - 1, sy - h - headH + by + 3, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // eyes
+    ctx.fillStyle = "#000";
+    const eo = f.facing > 0 ? 3 : -3;
+    ctx.fillRect(sx - 7 + eo, sy - h - 12, 4, 4);
+    ctx.fillRect(sx + 3 + eo, sy - h - 12, 4, 4);
+    // thyrsus on the back-facing side
+    const staffSide = f.facing > 0 ? -1 : 1;
+    const sxStaff = sx + staffSide * halfW * 0.85;
+    ctx.fillStyle = "#4a2f15";
+    ctx.fillRect(sxStaff - 1, sy - h - 14, 2, h * 0.95);
+    ctx.fillStyle = "#3a2818";
+    ctx.beginPath();
+    ctx.arc(sxStaff, sy - h - 18, 5, 0, Math.PI * 2);
+    ctx.fill();
+    // attack
+    if (f.attackTimer > 0) {
+      const phase = f.attackKind === "kick" ? 22 : 16;
+      const t = 1 - f.attackTimer / phase;
+      const ext = Math.sin(t * Math.PI) * (f.attackKind === "kick" ? 28 : 22) * sizeMul;
+      const armY = f.attackKind === "kick" ? sy - h * 0.45 : sy - h * 0.7;
+      const armH = (f.attackKind === "kick" ? 10 : 8) * sizeMul;
+      ctx.fillStyle = f.attackKind === "kick" ? robe : skin;
+      const ax = f.facing > 0 ? sx + halfW : sx - halfW - ext;
+      ctx.fillRect(ax, armY, ext, armH);
+      // wine goblet at fist
+      if (f.attackKind === "punch" && ext > 10) {
+        ctx.fillStyle = f.trim;
+        const tipX = f.facing > 0 ? ax + ext - 2 : ax - 5;
+        ctx.fillRect(tipX, armY - 4, 7, armH + 4);
+        ctx.fillStyle = "#5e1f74";
+        ctx.fillRect(tipX + 1, armY - 2, 5, 4);
+      }
+    }
+  }
+
+  function drawMinotaurBody(f, sx, sy) {
+    const flashing = f.hitFlash > 0 && f.hitFlash % 2 === 0;
+    const w = f.width, h = f.height, halfW = w / 2;
+    const sizeMul = w / 28;
+    const fur = flashing ? "#fff" : f.color;
+    const isKicking = f.attackTimer > 0 && f.attackKind === "kick";
+    // muscular fur legs
+    const legH = 32 * sizeMul;
+    ctx.fillStyle = fur;
+    if (isKicking) {
+      const backLegX = f.facing > 0 ? sx - halfW : sx + 1;
+      ctx.fillRect(backLegX, sy - legH, halfW - 1, legH);
+    } else {
+      ctx.fillRect(sx - halfW, sy - legH, halfW - 1, legH);
+      ctx.fillRect(sx + 1, sy - legH, halfW - 1, legH);
+    }
+    // hooves
+    ctx.fillStyle = "#0e0608";
+    if (isKicking) {
+      const backLegX = f.facing > 0 ? sx - halfW : sx + 1;
+      ctx.fillRect(backLegX, sy - 5, halfW - 1, 5);
+    } else {
+      ctx.fillRect(sx - halfW, sy - 5, halfW - 1, 5);
+      ctx.fillRect(sx + 1, sy - 5, halfW - 1, 5);
+    }
+    // loincloth
+    ctx.fillStyle = f.trim;
+    ctx.fillRect(sx - halfW + 1, sy - legH - 4, w - 2, 12);
+    // gold belt accent
+    ctx.fillStyle = "#d8a630";
+    ctx.fillRect(sx - halfW + 1, sy - legH - 6, w - 2, 2);
+    // muscular torso
+    ctx.fillStyle = fur;
+    ctx.fillRect(sx - halfW, sy - h, w, h - legH - 8);
+    // pec/abs shadow
+    ctx.fillStyle = "#1a0e08";
+    ctx.fillRect(sx - 1, sy - h + 4, 2, h * 0.35);
+    ctx.fillRect(sx - halfW + 4, sy - h + 6, w - 8, 1);
+    // bull head — wider than torso
+    const headW = w * 1.15;
+    const headH = 24 * sizeMul;
+    ctx.fillStyle = fur;
+    ctx.fillRect(sx - headW / 2, sy - h - headH + 4, headW, headH);
+    // muzzle (lighter snout)
+    ctx.fillStyle = "#5a3a26";
+    const muzzleW = headW * 0.55;
+    ctx.fillRect(sx - muzzleW / 2, sy - h - 6, muzzleW, 10);
+    // nostrils
+    ctx.fillStyle = "#000";
+    ctx.fillRect(sx - 5, sy - h - 1, 2, 2);
+    ctx.fillRect(sx + 3, sy - h - 1, 2, 2);
+    // ears
+    ctx.fillStyle = fur;
+    ctx.fillRect(sx - headW / 2 - 4, sy - h - headH + 8, 4, 6);
+    ctx.fillRect(sx + headW / 2, sy - h - headH + 8, 4, 6);
+    // horns: large outward-curving
+    ctx.fillStyle = "#e0d0a8";
+    ctx.beginPath();
+    ctx.moveTo(sx - headW / 2 + 2, sy - h - headH + 10);
+    ctx.lineTo(sx - headW / 2 - 12, sy - h - headH - 8);
+    ctx.lineTo(sx - headW / 2 - 5, sy - h - headH - 6);
+    ctx.lineTo(sx - headW / 2 + 8, sy - h - headH + 14);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(sx + headW / 2 - 2, sy - h - headH + 10);
+    ctx.lineTo(sx + headW / 2 + 12, sy - h - headH - 8);
+    ctx.lineTo(sx + headW / 2 + 5, sy - h - headH - 6);
+    ctx.lineTo(sx + headW / 2 - 8, sy - h - headH + 14);
+    ctx.closePath();
+    ctx.fill();
+    // glowing red eyes
+    ctx.fillStyle = "#ff3030";
+    const eo = f.facing > 0 ? 3 : -3;
+    ctx.fillRect(sx - 8 + eo, sy - h - 14, 4, 3);
+    ctx.fillRect(sx + 4 + eo, sy - h - 14, 4, 3);
+    // attack
+    if (f.attackTimer > 0) {
+      const phase = f.attackKind === "kick" ? 22 : 16;
+      const t = 1 - f.attackTimer / phase;
+      const ext = Math.sin(t * Math.PI) * (f.attackKind === "kick" ? 28 : 22) * sizeMul;
+      if (f.attackKind === "punch") {
+        const armY = sy - h * 0.7;
+        ctx.fillStyle = fur;
+        const ax = f.facing > 0 ? sx + halfW : sx - halfW - ext;
+        ctx.fillRect(ax, armY, ext, 10 * sizeMul);
+        // labrys axe at tip
+        if (ext > 10) {
+          ctx.fillStyle = "#888";
+          const ahX = f.facing > 0 ? ax + ext - 4 : ax - 8;
+          ctx.fillRect(ahX, armY - 8, 12, 24);
+          ctx.fillStyle = "#bbb";
+          ctx.fillRect(ahX, armY - 8, 12, 4);
+          ctx.fillRect(ahX, armY + 12, 12, 4);
+        }
+      } else {
+        const armY = sy - h * 0.45;
+        ctx.fillStyle = fur;
+        const ax = f.facing > 0 ? sx + halfW : sx - halfW - ext;
+        ctx.fillRect(ax, armY, ext, 12 * sizeMul);
+        ctx.fillStyle = "#0e0608";
+        const tipX = f.facing > 0 ? ax + ext - 4 : ax;
+        ctx.fillRect(tipX, armY + 4, 4, 10);
+      }
+    }
+  }
+
+  const player = new Fighter({
+    x: 120, z: 80, color: "#3aa655", trim: "#ff5151", hp: 120, kind: "player", style: "player", speed: 2.6,
+  });
+
+  const enemies = [];
+  // Per-style palette (color, trim) so mobs of the same kind have visual variation.
+  const mobPalettes = {
+    satyr: [
+      { color: "#5a3a1c", trim: "#a23b3b" },
+      { color: "#3a2412", trim: "#ffd34d" },
+      { color: "#6b4626", trim: "#7a4aa6" },
+    ],
+    skeleton: [
+      { color: "#e6dec7", trim: "#5a5a5a" },
+      { color: "#d8d0b8", trim: "#7a3030" },
+      { color: "#cbc4ac", trim: "#445a8a" },
+    ],
+  };
+  function spawnWave(startX, style) {
+    const palette = mobPalettes[style] ?? mobPalettes.satyr;
+    const count = 2 + Math.floor(Math.random() * 2);
+    for (let i = 0; i < count; i++) {
+      const p = palette[Math.floor(Math.random() * palette.length)];
+      enemies.push(new Fighter({
+        x: startX + 60 + i * 50,
+        z: 40 + Math.random() * 70,
+        facing: -1,
+        color: p.color, trim: p.trim,
+        hp: 40,
+        speed: 1.4 + Math.random() * 0.4,
+        kind: "goon",
+        style,
+      }));
+    }
+  }
+  function spawnBoss() {
+    if (level === 1) {
+      enemies.push(new Fighter({
+        x: Math.min(worldWidth - 200, player.x + 350),
+        z: 70, facing: -1,
+        hp: 80, speed: 1.0,
+        width: 50, height: 112,
+        color: "#5e1f74", trim: "#ffd34d",
+        style: "dionysus", kind: "boss",
+      }));
+    } else {
+      enemies.push(new Fighter({
+        x: Math.min(worldWidth - 200, player.x + 350),
+        z: 70, facing: -1,
+        hp: 80, speed: 1.3,
+        width: 52, height: 116,
+        color: "#3a2418", trim: "#7a1a1a",
+        style: "minotaur", kind: "boss",
+      }));
+    }
+  }
+  // ---------- Decor + obstacles ----------
+  // Each decor item: { z, draw(camX) }. They z-sort with fighters in render().
+  // Obstacles: { x, z, halfX, halfZ } — block ground-level movement.
+  const decor = [];
+  const obstacles = [];
+
+  function collidesAt(f, x, z) {
+    if (f.jumpY > 0) return null; // airborne — clear obstacles
+    const halfW = f.width / 2 - 2;
+    const halfD = 6;
+    for (const o of obstacles) {
+      if (Math.abs(x - o.x) < halfW + o.halfX && Math.abs(z - o.z) < halfD + o.halfZ) return o;
+    }
+    return null;
+  }
+  function moveWithCollision(f, dx, dz) {
+    if (collidesAt(f, f.x, f.z)) { f.x += dx; f.z += dz; return; } // already inside — allow escape
+    if (dx !== 0 && !collidesAt(f, f.x + dx, f.z)) f.x += dx;
+    if (dz !== 0 && !collidesAt(f, f.x, f.z + dz)) f.z += dz;
+  }
+  function spawnDecorBeach() {
+    let x = 180;
+    while (x < worldWidth - 200) { // leave the cave-entrance area clear of decor
+      const r = Math.random();
+      if (r < 0.20) {
+        // rock cluster (solid)
+        const baseX = x;
+        const baseZ = 10 + Math.random() * 100;
+        const tone = Math.random() < 0.3 ? "dark" : "light";
+        const count = 1 + Math.floor(Math.random() * 3);
+        for (let i = 0; i < count; i++) {
+          const rx = baseX + (Math.random() - 0.5) * 30;
+          const rz = baseZ + (Math.random() - 0.5) * 14;
+          const scale = 0.55 + Math.random() * 0.9;
+          decor.push({
+            z: rz,
+            draw: (camX) => drawRock(rx - camX, zToScreenY(rz), scale, tone),
+          });
+          obstacles.push({ x: rx, z: rz, halfX: 9 * scale, halfZ: 4.5 * scale });
+        }
+        x += 70 + Math.random() * 80;
+      } else if (r < 0.34) {
+        // driftwood log (solid)
+        const lx = x;
+        const lz = 25 + Math.random() * 85;
+        const len = 50 + Math.random() * 40;
+        const ang = (Math.random() - 0.5) * 0.6;
+        decor.push({
+          z: lz,
+          draw: (camX) => drawLog(lx - camX, zToScreenY(lz), len, ang),
+        });
+        obstacles.push({ x: lx, z: lz, halfX: len / 2, halfZ: 7 });
+        x += 180 + Math.random() * 120;
+      } else if (r < 0.46) {
+        // coconut palm
+        const px = x;
+        const pz = 4 + Math.random() * 28;
+        const scale = 1.05 + Math.random() * 0.25;
+        decor.push({
+          z: pz,
+          draw: (camX) => {
+            const sx = px - camX, sy = zToScreenY(pz);
+            ctx.fillStyle = "rgba(0,0,0,0.35)";
+            ctx.beginPath();
+            ctx.ellipse(sx, sy + 1, 14 * scale, 4 * scale, 0, 0, Math.PI * 2);
+            ctx.fill();
+            drawPalm(sx, sy, scale, "#1f6f3a");
+          },
+        });
+        x += 230 + Math.random() * 140;
+      } else if (r < 0.55) {
+        // fan palm
+        const px = x;
+        const pz = 4 + Math.random() * 30;
+        const scale = 0.9 + Math.random() * 0.25;
+        decor.push({
+          z: pz,
+          draw: (camX) => {
+            const sx = px - camX, sy = zToScreenY(pz);
+            ctx.fillStyle = "rgba(0,0,0,0.35)";
+            ctx.beginPath();
+            ctx.ellipse(sx, sy + 1, 16 * scale, 4 * scale, 0, 0, Math.PI * 2);
+            ctx.fill();
+            drawFanPalm(sx, sy, scale);
+          },
+        });
+        x += 220 + Math.random() * 160;
+      } else if (r < 0.65) {
+        // norfolk pine
+        const px = x;
+        const pz = 2 + Math.random() * 22;
+        const scale = 0.95 + Math.random() * 0.25;
+        decor.push({
+          z: pz,
+          draw: (camX) => {
+            const sx = px - camX, sy = zToScreenY(pz);
+            ctx.fillStyle = "rgba(0,0,0,0.35)";
+            ctx.beginPath();
+            ctx.ellipse(sx, sy + 1, 14 * scale, 4 * scale, 0, 0, Math.PI * 2);
+            ctx.fill();
+            drawPine(sx, sy, scale);
+          },
+        });
+        x += 250 + Math.random() * 200;
+      } else if (r < 0.71) {
+        // dead/driftwood palm
+        const px = x;
+        const pz = 20 + Math.random() * 80;
+        const scale = 0.95 + Math.random() * 0.2;
+        decor.push({
+          z: pz,
+          draw: (camX) => {
+            const sx = px - camX, sy = zToScreenY(pz);
+            ctx.fillStyle = "rgba(0,0,0,0.35)";
+            ctx.beginPath();
+            ctx.ellipse(sx, sy + 1, 12 * scale, 4 * scale, 0, 0, Math.PI * 2);
+            ctx.fill();
+            drawDriftPalm(sx, sy, scale);
+          },
+        });
+        x += 200 + Math.random() * 140;
+      } else if (r < 0.76) {
+        // beached skiff (solid)
+        const px = x;
+        const pz = 30 + Math.random() * 70;
+        const scale = 0.9 + Math.random() * 0.25;
+        decor.push({
+          z: pz,
+          draw: (camX) => drawBeachedSkiff(px - camX, zToScreenY(pz), scale),
+        });
+        obstacles.push({ x: px, z: pz, halfX: 28 * scale, halfZ: 8 });
+        x += 240 + Math.random() * 120;
+      } else if (r < 0.83) {
+        // broken Greek column ruin (solid)
+        const px = x;
+        const pz = 8 + Math.random() * 80;
+        const scale = 0.9 + Math.random() * 0.4;
+        const broken = Math.random() < 0.7;
+        decor.push({
+          z: pz,
+          draw: (camX) => drawColumnRuin(px - camX, zToScreenY(pz), scale, broken),
+        });
+        obstacles.push({ x: px, z: pz, halfX: 9 * scale, halfZ: 5 });
+        x += 110 + Math.random() * 120;
+      } else if (r < 0.89) {
+        // amphora (clay pot)
+        const px = x;
+        const pz = 30 + Math.random() * 70;
+        const scale = 0.7 + Math.random() * 0.4;
+        decor.push({
+          z: pz,
+          draw: (camX) => drawAmphora(px - camX, zToScreenY(pz), scale),
+        });
+        // small pots are solid
+        obstacles.push({ x: px, z: pz, halfX: 8 * scale, halfZ: 4 });
+        x += 90 + Math.random() * 80;
+      } else if (r < 0.95) {
+        // beach grass tuft (decorative)
+        const px = x;
+        const pz = 8 + Math.random() * 100;
+        const scale = 0.9 + Math.random() * 0.5;
+        decor.push({
+          z: pz,
+          draw: (camX) => drawGrassTuft(px - camX, zToScreenY(pz), scale),
+        });
+        x += 60 + Math.random() * 50;
+      } else {
+        // starfish (decorative)
+        const px = x;
+        const pz = 60 + Math.random() * 50;
+        const scale = 0.9 + Math.random() * 0.5;
+        const palette = ["#e07a3a", "#d44848", "#c46a8a"];
+        const col = palette[Math.floor(Math.random() * palette.length)];
+        decor.push({
+          z: pz - 0.1,
+          draw: (camX) => drawStarfish(px - camX, zToScreenY(pz), scale, col),
+        });
+        x += 70 + Math.random() * 50;
+      }
+    }
+  }
+
+  function spawnDecorCave() {
+    const crystalKinds = [
+      { color: "#5acfff", glow: "rgba(90,207,255,0.22)" },
+      { color: "#ff7adb", glow: "rgba(255,122,219,0.22)" },
+      { color: "#a3ff5a", glow: "rgba(163,255,90,0.22)" },
+      { color: "#ffd34d", glow: "rgba(255,211,77,0.22)" },
+    ];
+    const fungiKinds = [
+      { cap: "#5acfff", glow: "rgba(90,207,255,0.28)", bright: "#e8fbff" },
+      { cap: "#ff7adb", glow: "rgba(255,122,219,0.28)", bright: "#ffeaff" },
+      { cap: "#a3ff5a", glow: "rgba(163,255,90,0.28)", bright: "#f5ffd9" },
+    ];
+    let x = 180;
+    while (x < worldWidth - 80) {
+      const r = Math.random();
+      if (r < 0.20) {
+        // boulder cluster (solid)
+        const baseX = x;
+        const baseZ = 10 + Math.random() * 100;
+        const count = 1 + Math.floor(Math.random() * 3);
+        for (let i = 0; i < count; i++) {
+          const rx = baseX + (Math.random() - 0.5) * 32;
+          const rz = baseZ + (Math.random() - 0.5) * 14;
+          const scale = 0.7 + Math.random() * 1.0;
+          decor.push({
+            z: rz,
+            draw: (camX) => drawRock(rx - camX, zToScreenY(rz), scale, "dark"),
+          });
+          obstacles.push({ x: rx, z: rz, halfX: 9 * scale, halfZ: 4.5 * scale });
+        }
+        x += 80 + Math.random() * 80;
+      } else if (r < 0.40) {
+        // stalagmite (solid)
+        const sxw = x;
+        const sz = 5 + Math.random() * 105;
+        const h = 32 + Math.random() * 38;
+        const w = 9 + Math.random() * 8;
+        decor.push({
+          z: sz,
+          draw: (camX) => drawStalagmite(sxw - camX, zToScreenY(sz), w, h),
+        });
+        obstacles.push({ x: sxw, z: sz, halfX: w * 0.7, halfZ: 4 });
+        x += 80 + Math.random() * 70;
+      } else if (r < 0.48) {
+        // floor-to-ceiling cave column (solid, dramatic)
+        const sxw = x;
+        const sz = 4 + Math.random() * 30; // back of room so it doesn't dominate
+        const scale = 0.85 + Math.random() * 0.3;
+        decor.push({
+          z: sz,
+          draw: (camX) => drawCaveColumn(sxw - camX, zToScreenY(sz), scale),
+        });
+        obstacles.push({ x: sxw, z: sz, halfX: 9 * scale, halfZ: 4.5 * scale });
+        x += 220 + Math.random() * 160;
+      } else if (r < 0.66) {
+        // glowing crystal cluster (decorative)
+        const sxw = x;
+        const sz = 6 + Math.random() * 110;
+        const k = crystalKinds[Math.floor(Math.random() * crystalKinds.length)];
+        const count = 1 + Math.floor(Math.random() * 3);
+        for (let i = 0; i < count; i++) {
+          const cx2 = sxw + (i - (count - 1) / 2) * 7;
+          const scale = 0.8 + Math.random() * 0.5;
+          decor.push({
+            z: sz,
+            draw: (camX) => drawCrystal(cx2 - camX, zToScreenY(sz), scale, k.color, k.glow),
+          });
+        }
+        x += 130 + Math.random() * 110;
+      } else if (r < 0.74) {
+        // dark pool (decorative)
+        const sxw = x;
+        const sz = 25 + Math.random() * 80;
+        const w = 32 + Math.random() * 40;
+        decor.push({
+          z: sz - 0.2,
+          draw: (camX) => drawPool(sxw - camX, zToScreenY(sz), w),
+        });
+        x += 160 + Math.random() * 130;
+      } else if (r < 0.82) {
+        // pile of bones / skull (the Minotaur's victims)
+        const sxw = x;
+        const sz = 30 + Math.random() * 80;
+        const scale = 0.9 + Math.random() * 0.4;
+        decor.push({
+          z: sz - 0.05,
+          draw: (camX) => drawBonePile(sxw - camX, zToScreenY(sz), scale),
+        });
+        x += 110 + Math.random() * 90;
+      } else if (r < 0.89) {
+        // bronze brazier with green flame (animated)
+        const sxw = x;
+        const sz = 10 + Math.random() * 90;
+        const scale = 0.9 + Math.random() * 0.3;
+        decor.push({
+          z: sz,
+          draw: (camX) => drawBrazier(sxw - camX, zToScreenY(sz), scale),
+        });
+        obstacles.push({ x: sxw, z: sz, halfX: 6 * scale, halfZ: 3 });
+        x += 200 + Math.random() * 150;
+      } else if (r < 0.95) {
+        // glowing fungi (decorative bright spot)
+        const sxw = x;
+        const sz = 8 + Math.random() * 105;
+        const scale = 0.85 + Math.random() * 0.4;
+        const k = fungiKinds[Math.floor(Math.random() * fungiKinds.length)];
+        decor.push({
+          z: sz - 0.05,
+          draw: (camX) => drawGlowingFungi(sxw - camX, zToScreenY(sz), scale, k),
+        });
+        x += 90 + Math.random() * 80;
+      } else {
+        // glowing lava crack in the floor (decorative, animated)
+        const sxw = x;
+        const sz = 35 + Math.random() * 70;
+        const scale = 0.9 + Math.random() * 0.3;
+        const len = 30 + Math.random() * 30;
+        decor.push({
+          z: sz - 0.3, // draw under fighters
+          draw: (camX) => drawLavaCrack(sxw - camX, zToScreenY(sz), scale, len),
+        });
+        x += 180 + Math.random() * 140;
+      }
+    }
+  }
+
+  let camX = 0;
+  let score = 0;
+  let tick = 0;
+  let level = 1;
+  let pendingWaves = [];
+  let levelEndOpen = false;
+  let bossSpawned = false;
+  let transition = null; // { phase: 'out'|'in', t: 0..1, target: number }
+
+  function loadLevel(n) {
+    level = n;
+    enemies.length = 0;
+    decor.length = 0;
+    obstacles.length = 0;
+    levelEndOpen = false;
+    bossSpawned = false;
+    player.x = 120;
+    player.z = 80;
+    player.facing = 1;
+    player.knockbackVx = 0;
+    player.knockbackVz = 0;
+    player.jumpY = 0;
+    player.vy = 0;
+    player.attackTimer = 0;
+    player.attackHit = false;
+    player.hp = player.maxHp; // heal between levels
+    let mobStyle;
+    if (n === 1) {
+      worldWidth = 3000;
+      pendingWaves = [600, 1300, 2000];
+      mobStyle = "satyr";
+      spawnDecorBeach();
+    } else {
+      worldWidth = 2400;
+      pendingWaves = [500, 1100, 1700];
+      mobStyle = "skeleton";
+      spawnDecorCave();
+    }
+    if (pendingWaves.length > 0) spawnWave(pendingWaves.shift(), mobStyle);
+    camX = 0;
+  }
+  const healthFill = document.getElementById("health-fill");
+  const scoreEl = document.getElementById("score");
+
+  function rectsOverlap(a, b) {
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  }
+
+  function update() {
+    tick++;
+    let dx = 0, dz = 0;
+    if (keys.has("ArrowLeft") || keys.has("KeyA")) dx -= 1;
+    if (keys.has("ArrowRight") || keys.has("KeyD")) dx += 1;
+    if (keys.has("ArrowUp") || keys.has("KeyW")) dz -= 1;
+    if (keys.has("ArrowDown") || keys.has("KeyS")) dz += 1;
+    if (dx || dz) {
+      const len = Math.hypot(dx, dz);
+      moveWithCollision(player, (dx / len) * player.speed, (dz / len) * player.speed * 0.7);
+      if (dx !== 0) player.facing = dx > 0 ? 1 : -1;
+    }
+    if (consumePress("KeyJ")) player.startAttack("punch");
+    if (consumePress("KeyK")) player.startAttack("kick");
+    if (consumePress("Space")) player.jump();
+    player.update();
+
+    for (const e of enemies) {
+      if (!e.alive) continue;
+      const dxp = player.x - e.x;
+      const dzp = player.z - e.z;
+      const dist = Math.hypot(dxp, dzp);
+      if (dist > 36) {
+        moveWithCollision(e, Math.sign(dxp) * e.speed, Math.sign(dzp) * e.speed * 0.7);
+        e.facing = dxp >= 0 ? 1 : -1;
+      } else if (e.attackTimer === 0 && Math.random() < 0.025) {
+        e.startAttack(Math.random() < 0.5 ? "punch" : "kick");
+      }
+      e.update();
+    }
+
+    function resolveAttack(attacker, targets, dmg) {
+      const box = attacker.attackBox();
+      if (!box || attacker.attackHit) return;
+      const phase = attacker.attackKind === "kick" ? 22 : 16;
+      if (attacker.attackTimer > phase * 0.75 || attacker.attackTimer < phase * 0.25) return;
+      for (const t of targets) {
+        if (!t.alive) continue;
+        const tr = t.rect();
+        const zHit = t.z >= box.zMin && t.z <= box.zMax;
+        if (zHit && rectsOverlap(box, tr)) {
+          t.takeHit(attacker, dmg);
+          attacker.attackHit = true;
+          if (attacker === player && !t.alive) score += 100;
+          break;
+        }
+      }
+    }
+    resolveAttack(player, enemies, player.attackKind === "kick" ? 18 : 12);
+    for (const e of enemies) {
+      const baseDmg = e.attackKind === "kick" ? 10 : 6;
+      const dmg = e.kind === "boss" ? Math.round(baseDmg * 1.7) : baseDmg;
+      resolveAttack(e, [player], dmg);
+    }
+
+    for (let i = enemies.length - 1; i >= 0; i--) {
+      if (!enemies[i].alive) {
+        if (enemies[i].kind === "boss") score += 1000;
+        enemies.splice(i, 1);
+      }
+    }
+    if (enemies.length === 0) {
+      if (pendingWaves.length > 0) {
+        const mobStyle = level === 1 ? "satyr" : "skeleton";
+        spawnWave(pendingWaves.shift(), mobStyle);
+      } else if (!bossSpawned) {
+        spawnBoss();
+        bossSpawned = true;
+      } else {
+        levelEndOpen = true;
+      }
+    }
+
+    // level 1 → cave: walking into the cave entrance triggers transition
+    if (level === 1 && levelEndOpen && !transition && player.x >= worldWidth - 50) {
+      transition = { phase: "out", t: 0, target: 2 };
+    }
+
+    const target = player.x - W * 0.35;
+    camX += (target - camX) * 0.12;
+    camX = Math.max(0, Math.min(worldWidth - W, camX));
+
+    healthFill.style.width = `${Math.max(0, (player.hp / player.maxHp) * 100)}%`;
+    scoreEl.textContent = `SCORE ${score}`;
+  }
+
+  function drawCloud(x, y, scale) {
+    ctx.beginPath();
+    ctx.arc(x, y, 14 * scale, 0, Math.PI * 2);
+    ctx.arc(x + 14 * scale, y - 6 * scale, 16 * scale, 0, Math.PI * 2);
+    ctx.arc(x + 30 * scale, y, 13 * scale, 0, Math.PI * 2);
+    ctx.arc(x + 16 * scale, y + 5 * scale, 14 * scale, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawPalm(x, baseY, scale, leafColor) {
+    const trunkColor = "#7a4a22";
+    const trunkH = 60 * scale;
+    // segmented, slightly leaning trunk
+    ctx.fillStyle = trunkColor;
+    let topX = x;
+    for (let i = 0; i < 6; i++) {
+      const segH = trunkH / 6;
+      const lean = Math.sin((i + 1) * 0.6) * 2 * scale;
+      const sx = x + lean;
+      ctx.fillRect(sx - 2 * scale, baseY - (i + 1) * segH, 4 * scale, segH + 1);
+      if (i === 5) topX = sx;
+    }
+    const topY = baseY - trunkH;
+    // coconuts
+    ctx.fillStyle = "#3a1f0a";
+    ctx.beginPath();
+    ctx.arc(topX - 3 * scale, topY + 1 * scale, 2.2 * scale, 0, Math.PI * 2);
+    ctx.arc(topX + 3 * scale, topY + 2 * scale, 2.2 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    // fronds (curved, drooping)
+    ctx.strokeStyle = leafColor;
+    ctx.lineCap = "round";
+    ctx.lineWidth = 3 * scale;
+    const fronds = [
+      [-160, 28], [-125, 30], [-95, 22], [-85, 22], [-55, 30], [-20, 28],
+    ];
+    for (const [deg, len] of fronds) {
+      const ang = deg * Math.PI / 180;
+      const ex = topX + Math.cos(ang) * len * scale;
+      const ey = topY + Math.sin(ang) * len * scale;
+      const cx = (topX + ex) / 2;
+      const cy = (topY + ey) / 2 + 6 * scale;
+      ctx.beginPath();
+      ctx.moveTo(topX, topY);
+      ctx.quadraticCurveTo(cx, cy, ex, ey);
+      ctx.stroke();
+    }
+  }
+
+  function drawFanPalm(sx, baseY, scale) {
+    const trunkH = 50 * scale;
+    ctx.fillStyle = "#6a4520";
+    ctx.fillRect(sx - 3 * scale, baseY - trunkH, 6 * scale, trunkH);
+    ctx.fillStyle = "#4a2f15";
+    for (let i = 1; i < 5; i++) {
+      ctx.fillRect(sx - 3 * scale, baseY - i * (trunkH / 5), 6 * scale, 1);
+    }
+    const topY = baseY - trunkH;
+    // fan-shaped fronds: wedge triangles radiating up & out
+    ctx.fillStyle = "#2a8045";
+    for (let deg = -150; deg <= -30; deg += 22) {
+      const ang = deg * Math.PI / 180;
+      const len = 28 * scale;
+      const ex = sx + Math.cos(ang) * len;
+      const ey = topY + Math.sin(ang) * len;
+      const px = -Math.sin(ang) * 7 * scale;
+      const py = Math.cos(ang) * 7 * scale;
+      ctx.beginPath();
+      ctx.moveTo(sx, topY);
+      ctx.lineTo(ex + px, ey + py);
+      ctx.lineTo(ex - px, ey - py);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.fillStyle = "#1d6638";
+    ctx.beginPath();
+    ctx.arc(sx, topY, 5 * scale, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawPine(sx, baseY, scale) {
+    const h = 95 * scale;
+    ctx.fillStyle = "#4a2e10";
+    ctx.fillRect(sx - 2 * scale, baseY - h, 4 * scale, h);
+    // tiered foliage (Norfolk-pine silhouette)
+    for (let i = 0; i < 6; i++) {
+      const t = i / 5;
+      const layerY = baseY - h * 0.22 - (h * 0.78) * t;
+      const w = 26 * scale * (1 - t * 0.65);
+      ctx.fillStyle = i % 2 === 0 ? "#1c5a2a" : "#226633";
+      ctx.beginPath();
+      ctx.moveTo(sx, layerY - 9 * scale);
+      ctx.lineTo(sx - w, layerY + 5 * scale);
+      ctx.lineTo(sx + w, layerY + 5 * scale);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function drawDriftPalm(sx, baseY, scale) {
+    const h = 55 * scale;
+    // bare, leaning weathered trunk
+    for (let i = 0; i < 6; i++) {
+      const t = i / 5;
+      const lean = t * t * 22 * scale;
+      const segH = h / 6;
+      ctx.fillStyle = i % 2 === 0 ? "#8a6a4a" : "#74583a";
+      ctx.fillRect(sx - 2.5 * scale + lean, baseY - (i + 1) * segH, 5 * scale, segH + 1);
+    }
+    // a couple of broken stubs at the top
+    const topX = sx + 22 * scale;
+    const topY = baseY - h;
+    ctx.fillStyle = "#5a4028";
+    ctx.fillRect(topX, topY - 4 * scale, 7 * scale, 3 * scale);
+    ctx.fillRect(topX - 3 * scale, topY - 1 * scale, 4 * scale, 3 * scale);
+  }
+
+  function drawRock(sx, sy, scale, tone) {
+    const r = 13 * scale;
+    const base = tone === "dark" ? "#5a5a5a" : "#9a9a9a";
+    const hl = tone === "dark" ? "#7a7a7a" : "#c2c2c2";
+    const shade = tone === "dark" ? "#3a3a3a" : "#6a6a6a";
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 1, r * 0.95, r * 0.32, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // body
+    ctx.fillStyle = base;
+    ctx.beginPath();
+    ctx.ellipse(sx, sy - r * 0.55, r, r * 0.7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // shaded underside
+    ctx.fillStyle = shade;
+    ctx.beginPath();
+    ctx.ellipse(sx, sy - r * 0.25, r * 0.85, r * 0.25, 0, 0, Math.PI);
+    ctx.fill();
+    // highlight
+    ctx.fillStyle = hl;
+    ctx.beginPath();
+    ctx.ellipse(sx - r * 0.35, sy - r * 0.85, r * 0.45, r * 0.2, -0.3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawLog(sx, sy, len, ang) {
+    ctx.save();
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 1, len / 2 + 4, 5, ang, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.translate(sx, sy - 5);
+    ctx.rotate(ang);
+    // body
+    ctx.fillStyle = "#8a6a4a";
+    ctx.fillRect(-len / 2, -7, len, 14);
+    // underside shading
+    ctx.fillStyle = "#5a4028";
+    ctx.fillRect(-len / 2, 3, len, 4);
+    // bark grooves
+    ctx.fillStyle = "#6a4a28";
+    for (let i = -len / 2 + 5; i < len / 2 - 5; i += 7) {
+      ctx.fillRect(i, -5, 1, 8);
+    }
+    // end caps
+    for (const ex of [-len / 2, len / 2]) {
+      ctx.fillStyle = "#a08260";
+      ctx.beginPath();
+      ctx.ellipse(ex, 0, 3, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#7a5a38";
+      ctx.beginPath();
+      ctx.ellipse(ex, 0, 1.6, 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawCaveEntrance(sx, baseY) {
+    // rocky cliff backdrop rising from the back of the beach
+    ctx.fillStyle = "#6a5640";
+    ctx.beginPath();
+    ctx.moveTo(sx - 110, baseY);
+    ctx.lineTo(sx - 95, baseY - 60);
+    ctx.lineTo(sx - 70, baseY - 110);
+    ctx.lineTo(sx - 30, baseY - 150);
+    ctx.lineTo(sx + 30, baseY - 150);
+    ctx.lineTo(sx + 70, baseY - 110);
+    ctx.lineTo(sx + 95, baseY - 60);
+    ctx.lineTo(sx + 110, baseY);
+    ctx.closePath();
+    ctx.fill();
+    // shaded face
+    ctx.fillStyle = "#4a3826";
+    ctx.beginPath();
+    ctx.moveTo(sx - 110, baseY);
+    ctx.lineTo(sx - 95, baseY - 60);
+    ctx.lineTo(sx - 70, baseY - 110);
+    ctx.lineTo(sx - 40, baseY - 100);
+    ctx.lineTo(sx - 50, baseY - 30);
+    ctx.lineTo(sx - 80, baseY);
+    ctx.closePath();
+    ctx.fill();
+    // arch (mid)
+    ctx.fillStyle = "#2a1d18";
+    ctx.beginPath();
+    ctx.moveTo(sx - 36, baseY);
+    ctx.quadraticCurveTo(sx - 36, baseY - 90, sx, baseY - 90);
+    ctx.quadraticCurveTo(sx + 36, baseY - 90, sx + 36, baseY);
+    ctx.closePath();
+    ctx.fill();
+    // dark interior
+    ctx.fillStyle = "#0a0608";
+    ctx.beginPath();
+    ctx.moveTo(sx - 28, baseY);
+    ctx.quadraticCurveTo(sx - 28, baseY - 78, sx, baseY - 78);
+    ctx.quadraticCurveTo(sx + 28, baseY - 78, sx + 28, baseY);
+    ctx.closePath();
+    ctx.fill();
+    // a couple of scattered rocks at the cliff base
+    ctx.fillStyle = "#5a4a36";
+    ctx.beginPath();
+    ctx.ellipse(sx - 70, baseY - 4, 12, 6, 0, 0, Math.PI * 2);
+    ctx.ellipse(sx + 60, baseY - 5, 14, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // sign
+    ctx.fillStyle = "#ffd34d";
+    ctx.font = "bold 11px monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("CAVE", sx, baseY - 122);
+    ctx.textAlign = "start";
+  }
+
+  function drawTorch(x, y) {
+    // sconce
+    ctx.fillStyle = "#3a2818";
+    ctx.fillRect(x - 3, y - 2, 6, 8);
+    ctx.fillRect(x - 1, y + 6, 2, 5);
+    // flicker
+    const flicker = Math.sin(tick * 0.45 + x * 0.13) * 1.5;
+    // glow
+    ctx.fillStyle = "rgba(255,180,80,0.15)";
+    ctx.beginPath();
+    ctx.arc(x, y - 6, 30, 0, Math.PI * 2);
+    ctx.fill();
+    // outer flame
+    ctx.fillStyle = "#ff7a00";
+    ctx.beginPath();
+    ctx.ellipse(x, y - 9 + flicker, 5, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // inner flame
+    ctx.fillStyle = "#ffd34d";
+    ctx.beginPath();
+    ctx.ellipse(x, y - 8 + flicker, 3, 6, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawStalagmite(sx, sy, w, h) {
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 1, w * 0.6, 3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#3a2a3a";
+    ctx.beginPath();
+    ctx.moveTo(sx - w / 2, sy);
+    ctx.lineTo(sx + w / 2, sy);
+    ctx.lineTo(sx + 1, sy - h);
+    ctx.lineTo(sx - 1, sy - h);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "#5a4658";
+    ctx.beginPath();
+    ctx.moveTo(sx - 1, sy);
+    ctx.lineTo(sx + 1, sy);
+    ctx.lineTo(sx, sy - h);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawCrystal(sx, sy, scale, color, glow) {
+    const h = 18 * scale;
+    const w = 7 * scale;
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(sx, sy - h * 0.4, 18 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(sx - w / 2, sy);
+    ctx.lineTo(sx + w / 2, sy);
+    ctx.lineTo(sx + w / 3, sy - h * 0.7);
+    ctx.lineTo(sx, sy - h);
+    ctx.lineTo(sx - w / 3, sy - h * 0.7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.fillRect(sx - 1, sy - h + 2, 2, 4 * scale);
+  }
+
+  function drawPool(sx, sy, w) {
+    ctx.fillStyle = "rgba(20,40,80,0.65)";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy, w / 2, w * 0.18, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "rgba(140,210,255,0.25)";
+    ctx.beginPath();
+    ctx.ellipse(sx - w * 0.1, sy - 2, w * 0.28, w * 0.06, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // ---------- Beach detail props ----------
+
+  function drawTempleRuin(sx, baseY) {
+    // Distant Greek temple silhouette on a far promontory
+    const cliffH = 36;
+    // promontory cliff
+    ctx.fillStyle = "#3a4a5a";
+    ctx.beginPath();
+    ctx.moveTo(sx - 90, baseY);
+    ctx.lineTo(sx - 70, baseY - cliffH);
+    ctx.lineTo(sx + 70, baseY - cliffH);
+    ctx.lineTo(sx + 90, baseY);
+    ctx.closePath();
+    ctx.fill();
+    // temple base (steps)
+    ctx.fillStyle = "#dcd4b8";
+    ctx.fillRect(sx - 50, baseY - cliffH - 6, 100, 6);
+    ctx.fillRect(sx - 46, baseY - cliffH - 9, 92, 3);
+    // columns
+    ctx.fillStyle = "#f0e8c8";
+    for (let i = -4; i <= 4; i++) {
+      ctx.fillRect(sx + i * 11 - 2, baseY - cliffH - 30, 4, 21);
+    }
+    // entablature
+    ctx.fillStyle = "#dcd4b8";
+    ctx.fillRect(sx - 50, baseY - cliffH - 33, 100, 4);
+    // pediment (triangle)
+    ctx.fillStyle = "#e8e0c4";
+    ctx.beginPath();
+    ctx.moveTo(sx - 50, baseY - cliffH - 33);
+    ctx.lineTo(sx, baseY - cliffH - 50);
+    ctx.lineTo(sx + 50, baseY - cliffH - 33);
+    ctx.closePath();
+    ctx.fill();
+    // shaded right side
+    ctx.fillStyle = "rgba(0,0,0,0.18)";
+    ctx.beginPath();
+    ctx.moveTo(sx, baseY - cliffH - 50);
+    ctx.lineTo(sx + 50, baseY - cliffH - 33);
+    ctx.lineTo(sx + 50, baseY - cliffH - 29);
+    ctx.lineTo(sx, baseY - cliffH - 46);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawSailingShip(sx, sy, scale) {
+    // tiny ship on the far horizon
+    const s = scale ?? 1;
+    // hull
+    ctx.fillStyle = "#3a2a18";
+    ctx.fillRect(sx - 8 * s, sy - 2 * s, 16 * s, 3 * s);
+    ctx.fillRect(sx - 6 * s, sy + 1 * s, 12 * s, 1 * s);
+    // mast
+    ctx.fillStyle = "#5a3a18";
+    ctx.fillRect(sx - 0.5 * s, sy - 12 * s, 1 * s, 10 * s);
+    // sail (triangle, white)
+    ctx.fillStyle = "#f5efd9";
+    ctx.beginPath();
+    ctx.moveTo(sx, sy - 12 * s);
+    ctx.lineTo(sx + 6 * s, sy - 3 * s);
+    ctx.lineTo(sx, sy - 3 * s);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawSeagull(sx, sy, t) {
+    // simple V-shape with a flapping animation derived from t
+    const flap = Math.sin(t) * 1.5;
+    ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(sx - 6, sy + flap);
+    ctx.lineTo(sx - 2, sy - 2 - flap);
+    ctx.lineTo(sx, sy - 1);
+    ctx.lineTo(sx + 2, sy - 2 - flap);
+    ctx.lineTo(sx + 6, sy + flap);
+    ctx.stroke();
+    ctx.lineWidth = 1;
+  }
+
+  function drawBeachedSkiff(sx, sy, scale) {
+    const s = scale;
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.35)";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 1, 32 * s, 5 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // hull (curved trapezoid)
+    ctx.fillStyle = "#7a4f24";
+    ctx.beginPath();
+    ctx.moveTo(sx - 30 * s, sy - 8 * s);
+    ctx.lineTo(sx + 30 * s, sy - 8 * s);
+    ctx.lineTo(sx + 22 * s, sy);
+    ctx.lineTo(sx - 22 * s, sy);
+    ctx.closePath();
+    ctx.fill();
+    // hull plank lines
+    ctx.fillStyle = "#5a3818";
+    ctx.fillRect(sx - 28 * s, sy - 5 * s, 56 * s, 1);
+    ctx.fillRect(sx - 26 * s, sy - 2 * s, 52 * s, 1);
+    // gunwale (top edge)
+    ctx.fillStyle = "#a0682c";
+    ctx.fillRect(sx - 30 * s, sy - 9 * s, 60 * s, 2);
+    // mast (broken stub)
+    ctx.fillStyle = "#5a3a18";
+    ctx.fillRect(sx - 1, sy - 24 * s, 2, 16 * s);
+    // bench seat
+    ctx.fillStyle = "#5a3818";
+    ctx.fillRect(sx - 8 * s, sy - 8 * s, 16 * s, 2);
+  }
+
+  function drawColumnRuin(sx, sy, scale, broken) {
+    const s = scale;
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 1, 14 * s, 4 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // base block
+    const baseW = 22 * s, baseH = 6 * s;
+    ctx.fillStyle = "#bdb39a";
+    ctx.fillRect(sx - baseW / 2, sy - baseH, baseW, baseH);
+    ctx.fillStyle = "#9a917b";
+    ctx.fillRect(sx - baseW / 2, sy - 2, baseW, 2);
+    // shaft (fluted)
+    const shaftH = (broken ? 22 : 60) * s;
+    const shaftW = 16 * s;
+    ctx.fillStyle = "#e8dfc4";
+    ctx.fillRect(sx - shaftW / 2, sy - baseH - shaftH, shaftW, shaftH);
+    // flute lines
+    ctx.fillStyle = "#bdb39a";
+    for (let i = -2; i <= 2; i++) {
+      ctx.fillRect(sx + i * 3 * s, sy - baseH - shaftH, 1, shaftH);
+    }
+    // broken jagged top
+    if (broken) {
+      ctx.fillStyle = "#bdb39a";
+      ctx.beginPath();
+      ctx.moveTo(sx - shaftW / 2, sy - baseH - shaftH);
+      ctx.lineTo(sx - shaftW / 2 + 4, sy - baseH - shaftH - 5);
+      ctx.lineTo(sx - 2, sy - baseH - shaftH - 2);
+      ctx.lineTo(sx + 2, sy - baseH - shaftH - 7);
+      ctx.lineTo(sx + shaftW / 2 - 4, sy - baseH - shaftH - 1);
+      ctx.lineTo(sx + shaftW / 2, sy - baseH - shaftH - 3);
+      ctx.lineTo(sx + shaftW / 2, sy - baseH - shaftH);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      // capital (Doric: simple flat block)
+      ctx.fillStyle = "#bdb39a";
+      ctx.fillRect(sx - shaftW / 2 - 2, sy - baseH - shaftH - 5, shaftW + 4, 5);
+      ctx.fillStyle = "#e8dfc4";
+      ctx.fillRect(sx - shaftW / 2 - 4, sy - baseH - shaftH - 8, shaftW + 8, 3);
+    }
+  }
+
+  function drawAmphora(sx, sy, scale) {
+    const s = scale;
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.3)";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 1, 9 * s, 3 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // body (oval)
+    ctx.fillStyle = "#a85a2a";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy - 12 * s, 9 * s, 13 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // shaded right side
+    ctx.fillStyle = "#7a3e18";
+    ctx.beginPath();
+    ctx.ellipse(sx + 2 * s, sy - 12 * s, 6 * s, 12 * s, 0, -Math.PI / 2, Math.PI / 2);
+    ctx.fill();
+    // neck
+    ctx.fillStyle = "#a85a2a";
+    ctx.fillRect(sx - 4 * s, sy - 28 * s, 8 * s, 8 * s);
+    // lip
+    ctx.fillRect(sx - 5 * s, sy - 30 * s, 10 * s, 2);
+    // handles
+    ctx.strokeStyle = "#7a3e18";
+    ctx.lineWidth = 2 * s;
+    ctx.beginPath();
+    ctx.arc(sx - 8 * s, sy - 22 * s, 4 * s, -Math.PI / 2, Math.PI / 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(sx + 8 * s, sy - 22 * s, 4 * s, Math.PI / 2, 3 * Math.PI / 2);
+    ctx.stroke();
+    ctx.lineWidth = 1;
+    // black band painted around the middle
+    ctx.fillStyle = "#1a0a06";
+    ctx.fillRect(sx - 8 * s, sy - 14 * s, 16 * s, 2);
+    ctx.fillRect(sx - 8 * s, sy - 9 * s, 16 * s, 2);
+  }
+
+  function drawGrassTuft(sx, sy, scale) {
+    const s = scale;
+    ctx.strokeStyle = "#5a8a3a";
+    ctx.lineWidth = 1;
+    for (let i = -3; i <= 3; i++) {
+      const lean = i * 0.15;
+      ctx.beginPath();
+      ctx.moveTo(sx + i * 1.5 * s, sy);
+      ctx.lineTo(sx + i * 1.5 * s + lean * 5 * s, sy - (8 + Math.abs(i) * -1 + Math.random() * 0) * s);
+      ctx.stroke();
+    }
+    // a couple of darker blades behind
+    ctx.strokeStyle = "#3a6a2a";
+    for (let i = -2; i <= 2; i++) {
+      ctx.beginPath();
+      ctx.moveTo(sx + i * 2 * s, sy);
+      ctx.lineTo(sx + i * 2 * s + i * s, sy - 6 * s);
+      ctx.stroke();
+    }
+  }
+
+  function drawStarfish(sx, sy, scale, color) {
+    const s = scale;
+    const points = 5;
+    const r1 = 7 * s, r2 = 3 * s;
+    ctx.fillStyle = color ?? "#e07a3a";
+    ctx.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const r = i % 2 === 0 ? r1 : r2;
+      const a = (i * Math.PI) / points - Math.PI / 2;
+      const x = sx + Math.cos(a) * r;
+      const y = sy + Math.sin(a) * r * 0.5;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.fill();
+    // dot pattern
+    ctx.fillStyle = "rgba(255,255,255,0.4)";
+    ctx.fillRect(sx - 1, sy - 1, 1, 1);
+    ctx.fillRect(sx + 2, sy + 1, 1, 1);
+    ctx.fillRect(sx - 2, sy + 1, 1, 1);
+  }
+
+  // ---------- Cave detail props ----------
+
+  function drawCaveArch(sx, baseY, scale) {
+    const s = scale;
+    const w = 30 * s, h = 36 * s;
+    // outer stone frame
+    ctx.fillStyle = "#1c121d";
+    ctx.beginPath();
+    ctx.moveTo(sx - w / 2, baseY);
+    ctx.lineTo(sx - w / 2, baseY - h * 0.6);
+    ctx.quadraticCurveTo(sx - w / 2, baseY - h, sx, baseY - h);
+    ctx.quadraticCurveTo(sx + w / 2, baseY - h, sx + w / 2, baseY - h * 0.6);
+    ctx.lineTo(sx + w / 2, baseY);
+    ctx.closePath();
+    ctx.fill();
+    // dark interior
+    ctx.fillStyle = "#06030a";
+    ctx.beginPath();
+    ctx.moveTo(sx - w / 2 + 4, baseY);
+    ctx.lineTo(sx - w / 2 + 4, baseY - h * 0.6);
+    ctx.quadraticCurveTo(sx - w / 2 + 4, baseY - h + 4, sx, baseY - h + 4);
+    ctx.quadraticCurveTo(sx + w / 2 - 4, baseY - h + 4, sx + w / 2 - 4, baseY - h * 0.6);
+    ctx.lineTo(sx + w / 2 - 4, baseY);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawCaveColumn(sx, sy, scale) {
+    const s = scale;
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 1, 12 * s, 3.5 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // full-height pillar where a stalactite fused with a stalagmite
+    const totalH = 200 * s;
+    const wMax = 14 * s;
+    const wMid = 9 * s;
+    ctx.fillStyle = "#3a2a3a";
+    ctx.beginPath();
+    ctx.moveTo(sx - wMax / 2, sy);
+    ctx.lineTo(sx - wMid / 2, sy - totalH * 0.5);
+    ctx.lineTo(sx - wMax / 2 - 1, sy - totalH);
+    ctx.lineTo(sx + wMax / 2 + 1, sy - totalH);
+    ctx.lineTo(sx + wMid / 2, sy - totalH * 0.5);
+    ctx.lineTo(sx + wMax / 2, sy);
+    ctx.closePath();
+    ctx.fill();
+    // highlight stripe down the middle
+    ctx.fillStyle = "#5a4658";
+    ctx.fillRect(sx - 1, sy - totalH + 4, 2, totalH - 8);
+    // bulge texture
+    ctx.fillStyle = "#241828";
+    ctx.fillRect(sx - wMid / 2 - 1, sy - totalH * 0.5 - 4, wMid + 2, 2);
+  }
+
+  function drawBonePile(sx, sy, scale) {
+    const s = scale;
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.4)";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 1, 14 * s, 3 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    const bone = "#e6dec7";
+    // long bones (femurs)
+    ctx.fillStyle = bone;
+    ctx.fillRect(sx - 10 * s, sy - 2 * s, 14 * s, 2);
+    ctx.fillRect(sx - 4 * s, sy - 4 * s, 12 * s, 2);
+    // bone knobs
+    ctx.beginPath();
+    ctx.arc(sx - 10 * s, sy - 2 * s + 1, 1.5 * s, 0, Math.PI * 2);
+    ctx.arc(sx + 4 * s, sy - 2 * s + 1, 1.5 * s, 0, Math.PI * 2);
+    ctx.arc(sx - 4 * s, sy - 4 * s + 1, 1.5 * s, 0, Math.PI * 2);
+    ctx.arc(sx + 8 * s, sy - 4 * s + 1, 1.5 * s, 0, Math.PI * 2);
+    ctx.fill();
+    // skull on top
+    ctx.fillStyle = bone;
+    ctx.beginPath();
+    ctx.ellipse(sx + 1 * s, sy - 8 * s, 5 * s, 4 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // jaw
+    ctx.fillRect(sx - 3 * s, sy - 6 * s, 8 * s, 2);
+    // eye sockets
+    ctx.fillStyle = "#000";
+    ctx.fillRect(sx - 2 * s, sy - 9 * s, 2, 2);
+    ctx.fillRect(sx + 2 * s, sy - 9 * s, 2, 2);
+  }
+
+  function drawBrazier(sx, sy, scale) {
+    const s = scale;
+    // shadow
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy + 1, 9 * s, 3 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // tripod base
+    ctx.fillStyle = "#3a2a18";
+    ctx.fillRect(sx - 1, sy - 14 * s, 2, 14 * s);
+    ctx.fillRect(sx - 7 * s, sy - 4 * s, 2, 4 * s);
+    ctx.fillRect(sx + 5 * s, sy - 4 * s, 2, 4 * s);
+    // bowl (stone)
+    ctx.fillStyle = "#5a4a3a";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy - 14 * s, 9 * s, 4 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#3a2a1c";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy - 14 * s, 7 * s, 2.5 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // green flame (tick-driven flicker)
+    const flicker = Math.sin(tick * 0.4 + sx * 0.07) * 1.5;
+    // glow
+    ctx.fillStyle = "rgba(120,255,140,0.18)";
+    ctx.beginPath();
+    ctx.arc(sx, sy - 18 * s, 22 * s, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#3a8a3a";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy - 22 * s + flicker, 5 * s, 9 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#a3ff5a";
+    ctx.beginPath();
+    ctx.ellipse(sx, sy - 21 * s + flicker, 3 * s, 6 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawLavaCrack(sx, sy, scale, len) {
+    // a glowing crack in the floor
+    const pulse = 0.6 + Math.sin(tick * 0.1 + sx * 0.05) * 0.3;
+    // glow halo
+    ctx.fillStyle = `rgba(255,80,40,${0.18 * pulse})`;
+    ctx.beginPath();
+    ctx.ellipse(sx, sy, len, 6 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // crack itself (jagged segments)
+    ctx.strokeStyle = `rgba(255,180,80,${0.9 * pulse})`;
+    ctx.lineWidth = 1.5 * scale;
+    ctx.beginPath();
+    let cx = sx - len * 0.5, cy = sy;
+    ctx.moveTo(cx, cy);
+    for (let i = 1; i <= 6; i++) {
+      const nx = sx - len * 0.5 + (len / 6) * i;
+      const ny = sy + (((i + Math.floor(sx)) % 3) - 1) * 1.5 * scale;
+      ctx.lineTo(nx, ny);
+    }
+    ctx.stroke();
+    ctx.lineWidth = 1;
+  }
+
+  function drawGlowingFungi(sx, sy, scale, color) {
+    const s = scale;
+    // halo
+    ctx.fillStyle = color.glow;
+    ctx.beginPath();
+    ctx.arc(sx, sy - 3 * s, 14 * s, 0, Math.PI * 2);
+    ctx.fill();
+    // stems
+    ctx.fillStyle = "#c8c0a0";
+    ctx.fillRect(sx - 4 * s, sy - 6 * s, 1.5 * s, 6 * s);
+    ctx.fillRect(sx, sy - 8 * s, 1.5 * s, 8 * s);
+    ctx.fillRect(sx + 4 * s, sy - 5 * s, 1.5 * s, 5 * s);
+    // caps
+    ctx.fillStyle = color.cap;
+    ctx.beginPath();
+    ctx.ellipse(sx - 4 * s, sy - 7 * s, 3 * s, 2 * s, 0, 0, Math.PI * 2);
+    ctx.ellipse(sx, sy - 9 * s, 4 * s, 2.5 * s, 0, 0, Math.PI * 2);
+    ctx.ellipse(sx + 4 * s, sy - 6 * s, 3 * s, 2 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // tiny bright dot on top
+    ctx.fillStyle = color.bright;
+    ctx.fillRect(sx - 1, sy - 10 * s, 2, 2);
+  }
+
+  function drawBat(sx, sy, t) {
+    // small flapping bat
+    const flap = Math.sin(t) * 2;
+    ctx.fillStyle = "#1a0a18";
+    // body
+    ctx.fillRect(sx - 1, sy - 1, 2, 2);
+    // wings (triangles that flap)
+    ctx.beginPath();
+    ctx.moveTo(sx - 1, sy);
+    ctx.lineTo(sx - 6, sy - flap);
+    ctx.lineTo(sx - 4, sy + 1);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(sx + 1, sy);
+    ctx.lineTo(sx + 6, sy - flap);
+    ctx.lineTo(sx + 4, sy + 1);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawBackground() {
+    if (level === 1) drawBackgroundBeach();
+    else drawBackgroundCave();
+  }
+
+  function drawBackgroundCave() {
+    // dark backdrop
+    ctx.fillStyle = "#16101a";
+    ctx.fillRect(0, 0, W, H);
+
+    // ceiling area with stalactites
+    const ceilGrad = ctx.createLinearGradient(0, 0, 0, 220);
+    ceilGrad.addColorStop(0, "#2a1d2e");
+    ceilGrad.addColorStop(1, "#16101a");
+    ctx.fillStyle = ceilGrad;
+    ctx.fillRect(0, 0, W, 220);
+
+    // primary stalactites
+    const spx = -((camX * 0.35) % 70);
+    ctx.fillStyle = "#3a2a3c";
+    for (let i = -1; i < W / 70 + 2; i++) {
+      const cx = spx + i * 70;
+      const len = 26 + ((i * 17) % 30);
+      ctx.beginPath();
+      ctx.moveTo(cx, 0);
+      ctx.lineTo(cx + 10, 0);
+      ctx.lineTo(cx + 5, len);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // shorter background stalactites
+    const spx2 = -((camX * 0.55) % 38);
+    ctx.fillStyle = "#241828";
+    for (let i = -1; i < W / 38 + 2; i++) {
+      const cx = spx2 + i * 38 + 18;
+      const len = 10 + ((i * 7) % 20);
+      ctx.beginPath();
+      ctx.moveTo(cx, 0);
+      ctx.lineTo(cx + 6, 0);
+      ctx.lineTo(cx + 3, len);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // back wall band
+    ctx.fillStyle = "#1c121f";
+    ctx.fillRect(0, 220, W, 80);
+
+    // dark archways and side passages cut into the back wall (parallax)
+    const apx = -((camX * 0.5) % 280);
+    for (let i = -1; i < W / 280 + 2; i++) {
+      drawCaveArch(apx + i * 280 + 60, 296, 1.1);
+      drawCaveArch(apx + i * 280 + 200, 296, 0.85);
+    }
+
+    // wall torches (parallax)
+    const tpx = -((camX * 0.6) % 360);
+    for (let i = -1; i < W / 360 + 2; i++) {
+      drawTorch(tpx + i * 360 + 90, 250);
+      drawTorch(tpx + i * 360 + 250, 240);
+    }
+
+    // bats fluttering near the ceiling (animated)
+    const bpx = -((camX * 0.4 + tick * 0.6) % 320);
+    for (let i = -1; i < W / 320 + 2; i++) {
+      drawBat(bpx + i * 320 + 50,  60 + ((i * 11) % 40), tick * 0.5 + i);
+      drawBat(bpx + i * 320 + 170, 90 + ((i * 23) % 50), tick * 0.5 + i + 1.3);
+      drawBat(bpx + i * 320 + 250, 50 + ((i * 17) % 30), tick * 0.5 + i + 0.7);
+    }
+
+    // floor
+    const floorGrad = ctx.createLinearGradient(0, FLOOR_SCREEN_TOP, 0, H);
+    floorGrad.addColorStop(0, "#3a2e26");
+    floorGrad.addColorStop(1, "#221814");
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(0, FLOOR_SCREEN_TOP, W, H - FLOOR_SCREEN_TOP);
+    // wall/floor edge
+    ctx.fillStyle = "#0e0810";
+    ctx.fillRect(0, FLOOR_SCREEN_TOP, W, 2);
+
+    // floor pebbles
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    const sp = -((camX) % 19);
+    for (let y = FLOOR_SCREEN_TOP + 14; y < H; y += 21) {
+      for (let i = 0; i * 19 < W + 19; i++) {
+        const jitter = ((y * 11 + i * 5) % 9);
+        ctx.fillRect(sp + i * 19 + jitter, y + (jitter % 3), 2, 2);
+      }
+    }
+    // warm-toned highlights
+    ctx.fillStyle = "rgba(180,140,80,0.10)";
+    for (let y = FLOOR_SCREEN_TOP + 22; y < H; y += 31) {
+      for (let i = 0; i * 28 < W + 28; i++) {
+        const jitter = ((y * 7 + i * 3) % 13);
+        ctx.fillRect(-((camX) % 28) + i * 28 + jitter, y, 3, 1);
+      }
+    }
+
+    // edge vignette for cave moodiness
+    const vg = ctx.createRadialGradient(W / 2, H / 2, 140, W / 2, H / 2, 720);
+    vg.addColorStop(0, "rgba(0,0,0,0)");
+    vg.addColorStop(1, "rgba(0,0,0,0.55)");
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  function drawBackgroundBeach() {
+    // sky: blue → warm peach near horizon
+    const sky = ctx.createLinearGradient(0, 0, 0, 240);
+    sky.addColorStop(0, "#7ec4f5");
+    sky.addColorStop(0.7, "#ffd9a8");
+    sky.addColorStop(1, "#ffb98a");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, 240);
+
+    // sun (very slow parallax — feels like a fixed celestial body)
+    const sunX = (W * 0.78) - (camX * 0.05);
+    const sunY = 90;
+    ctx.fillStyle = "rgba(255, 245, 200, 0.45)";
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 58, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#ffeb8a";
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 36, 0, Math.PI * 2);
+    ctx.fill();
+
+    // clouds (slow parallax)
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    const cpx = -((camX * 0.15) % 360);
+    for (let i = -1; i < W / 360 + 2; i++) {
+      drawCloud(cpx + i * 360 + 40, 55, 1.0);
+      drawCloud(cpx + i * 360 + 200, 110, 0.75);
+    }
+
+    // distant temple ruin on a far promontory (very slow parallax)
+    const templeX = 1400 - camX * 0.18;
+    if (templeX > -200 && templeX < W + 200) {
+      drawTempleRuin(templeX, 240);
+    }
+    const temple2X = 600 - camX * 0.18;
+    if (temple2X > -200 && temple2X < W + 200) {
+      drawTempleRuin(temple2X, 240);
+    }
+
+    // small sailing ships out on the water (slow parallax)
+    const shipPx = -((camX * 0.25) % 380);
+    for (let i = -1; i < W / 380 + 2; i++) {
+      drawSailingShip(shipPx + i * 380 + 80, 220, 1.0);
+      drawSailingShip(shipPx + i * 380 + 240, 232, 0.7);
+    }
+
+    // seagulls drifting slowly across the sky (animated)
+    const gpx = -((camX * 0.3 + tick * 0.4) % 400);
+    for (let i = -1; i < W / 400 + 2; i++) {
+      drawSeagull(gpx + i * 400 + 60, 70 + ((i * 31) % 50), tick * 0.4 + i);
+      drawSeagull(gpx + i * 400 + 180, 110 + ((i * 17) % 30), tick * 0.4 + i + 1.7);
+      drawSeagull(gpx + i * 400 + 320, 140 + ((i * 43) % 40), tick * 0.4 + i + 0.6);
+    }
+
+    // ocean band
+    const oceanTop = 240;
+    const oceanBottom = 300;
+    const oceanGrad = ctx.createLinearGradient(0, oceanTop, 0, oceanBottom);
+    oceanGrad.addColorStop(0, "#1d8aaf");
+    oceanGrad.addColorStop(1, "#34b3d4");
+    ctx.fillStyle = oceanGrad;
+    ctx.fillRect(0, oceanTop, W, oceanBottom - oceanTop);
+    // horizon line
+    ctx.fillStyle = "#0e6a8a";
+    ctx.fillRect(0, oceanTop, W, 2);
+    // shimmer
+    ctx.fillStyle = "rgba(255,255,255,0.4)";
+    for (let y = oceanTop + 10; y < oceanBottom - 4; y += 9) {
+      const offset = (tick * 0.6 + y * 5) % 60;
+      for (let x = -offset; x < W; x += 60) {
+        ctx.fillRect(x, y, 14, 1);
+      }
+    }
+    // gentle wave crests at the shoreline
+    ctx.fillStyle = "rgba(255,255,255,0.7)";
+    for (let x = -((camX * 0.3) % 24); x < W; x += 24) {
+      const wob = Math.sin((x + tick * 1.2) * 0.05) * 1.2;
+      ctx.fillRect(x, oceanBottom - 3 + wob, 12, 2);
+    }
+
+    // distant palm trees (slow parallax, rooted on the far shore)
+    const dpx = -((camX * 0.45) % 240);
+    for (let i = -1; i < W / 240 + 2; i++) {
+      drawPalm(dpx + i * 240 + 30, 298, 0.7, "#1f6638");
+      drawPalm(dpx + i * 240 + 150, 298, 0.55, "#1c5b2f");
+    }
+
+    // sand (foreground floor)
+    const sandGrad = ctx.createLinearGradient(0, FLOOR_SCREEN_TOP, 0, H);
+    sandGrad.addColorStop(0, "#f3e2a8");
+    sandGrad.addColorStop(1, "#d9b46a");
+    ctx.fillStyle = sandGrad;
+    ctx.fillRect(0, FLOOR_SCREEN_TOP, W, H - FLOOR_SCREEN_TOP);
+
+    // wet-sand line (where surf meets beach)
+    ctx.fillStyle = "#c19a55";
+    ctx.fillRect(0, FLOOR_SCREEN_TOP, W, 2);
+
+    // sand specks (scroll with camera to sell motion)
+    ctx.fillStyle = "rgba(120, 80, 30, 0.4)";
+    const sp = -((camX) % 23);
+    for (let y = FLOOR_SCREEN_TOP + 16; y < H; y += 19) {
+      for (let i = 0; i * 23 < W + 23; i++) {
+        const jitter = ((y * 13 + i * 7) % 11);
+        const x = sp + i * 23 + jitter;
+        ctx.fillRect(x, y + (jitter % 3), 2, 2);
+      }
+    }
+    // a few seashell-ish dots
+    ctx.fillStyle = "rgba(255, 240, 220, 0.85)";
+    const shx = -((camX * 0.9) % 137);
+    for (let i = -1; i < W / 137 + 2; i++) {
+      const x = shx + i * 137 + 40;
+      const y = FLOOR_SCREEN_TOP + 36 + ((i * 53) % 60);
+      ctx.fillRect(x, y, 4, 3);
+      ctx.fillRect(x + 1, y - 1, 2, 1);
+    }
+
+    // cave entrance at the right end of the beach
+    const caveSx = (worldWidth - 60) - camX;
+    if (caveSx > -180 && caveSx < W + 180) {
+      drawCaveEntrance(caveSx, FLOOR_SCREEN_TOP);
+    }
+  }
+
+  function render() {
+    ctx.clearRect(0, 0, W, H);
+    drawBackground();
+    const all = [player, ...enemies, ...decor].slice().sort((a, b) => a.z - b.z);
+    for (const f of all) f.draw(camX);
+    // boss HP bar
+    const boss = enemies.find(e => e.kind === "boss" && e.alive);
+    if (boss) {
+      const barW = 420, barH = 16;
+      const barX = (W - barW) / 2, barY = 50;
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fillRect(barX - 3, barY - 3, barW + 6, barH + 6);
+      ctx.fillStyle = "#2a1018";
+      ctx.fillRect(barX, barY, barW, barH);
+      ctx.fillStyle = boss.color;
+      ctx.fillRect(barX, barY, barW * Math.max(0, boss.hp / boss.maxHp), barH);
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 12px monospace";
+      ctx.textAlign = "center";
+      const name = boss.style === "dionysus" ? "DIONYSUS" : "MINOTAUR";
+      ctx.fillText(name, W / 2, barY - 6);
+      ctx.textAlign = "start";
+    }
+    if (transition) {
+      const a = transition.phase === "out" ? transition.t : 1 - transition.t;
+      ctx.fillStyle = `rgba(0,0,0,${Math.min(1, a)})`;
+      ctx.fillRect(0, 0, W, H);
+      if (transition.phase === "in") {
+        ctx.fillStyle = "#ffd34d";
+        ctx.font = "bold 32px monospace";
+        ctx.textAlign = "center";
+        const label = level === 2 ? "LEVEL 2 — THE CAVE" : `LEVEL ${level}`;
+        ctx.fillText(label, W / 2, H / 2);
+        ctx.textAlign = "start";
+      }
+    } else if (level === 1 && levelEndOpen) {
+      ctx.fillStyle = "#ffd34d";
+      ctx.font = "bold 14px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("→ ENTER THE CAVE", W / 2, 40);
+      ctx.textAlign = "start";
+    } else if (level === 2 && levelEndOpen) {
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fillRect(0, H / 2 - 60, W, 120);
+      ctx.fillStyle = "#ffd34d";
+      ctx.font = "bold 36px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("VICTORY!", W / 2, H / 2 - 8);
+      ctx.fillStyle = "#fff";
+      ctx.font = "14px monospace";
+      ctx.fillText("The Minotaur is slain.", W / 2, H / 2 + 22);
+      ctx.textAlign = "start";
+    }
+    if (!player.alive) {
+      ctx.fillStyle = "rgba(0,0,0,0.6)";
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = "#ff5151";
+      ctx.font = "bold 48px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText("GAME OVER", W / 2, H / 2);
+      ctx.fillStyle = "#fff";
+      ctx.font = "16px monospace";
+      ctx.fillText("Refresh to try again", W / 2, H / 2 + 32);
+      ctx.textAlign = "start";
+    }
+  }
+
+  function frame() {
+    if (transition) {
+      transition.t += 1 / 30; // ~0.5s per phase at 60fps
+      if (transition.phase === "out" && transition.t >= 1) {
+        loadLevel(transition.target);
+        transition.phase = "in";
+        transition.t = 0;
+      } else if (transition.phase === "in" && transition.t >= 1) {
+        transition = null;
+      }
+    } else if (player.alive) {
+      update();
+    }
+    render();
+    requestAnimationFrame(frame);
+  }
+  loadLevel(1);
+  requestAnimationFrame(frame);
+})();
+  </script>
+</body>
+</html>
